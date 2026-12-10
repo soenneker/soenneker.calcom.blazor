@@ -47,7 +47,7 @@
     <ItemGroup>
         <PackageReference Include="Microsoft.AspNetCore.Components.Web" Version="11.0.1" />
         <PackageReference Include="Soenneker.Gen.EnumValues" Version="11.0.72" />
-        <PackageReference Include="Soenneker.Asyncs.Initializers" Version="11.0.158" />
-        <PackageReference Include="Soenneker.Blazor.Utils.ResourceLoader" Version="11.0.1919" />
+        <PackageReference Include="Soenneker.Asyncs.Initializers" Version="11.0.159" />
+        <PackageReference Include="Soenneker.Blazor.Utils.ResourceLoader" Version="11.0.1920" />
     </ItemGroup>
 </Project>
