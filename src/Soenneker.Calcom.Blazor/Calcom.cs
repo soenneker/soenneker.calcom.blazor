@@ -109,12 +109,13 @@ public sealed class Calcom : ICalcom
         ArgumentNullException.ThrowIfNull(options);
         ArgumentException.ThrowIfNullOrWhiteSpace(options.CalLink);
         string link = options.CalLink;
-        string path = Uri.UnescapeDataString(link.Split('?')[0]);
+        int query = link.IndexOf('?');
+        string path = Uri.UnescapeDataString(query < 0 ? link : link[..query]);
         if (string.IsNullOrWhiteSpace(path) || path.StartsWith('/') || path.Contains('\\') || path.Contains(':') || path.Contains('#') ||
             link.Contains('#') || link.AsSpan().ContainsAny('\r', '\n', '\t'))
             throw new ArgumentException("CalLink must be a relative booking path such as username/demo, optionally followed by query parameters.", nameof(options));
-        foreach (string segment in path.Split('/'))
-            if (segment is "." or "..")
+        foreach (Range segment in path.AsSpan().Split('/'))
+            if (path.AsSpan(segment) is "." or "..")
                 throw new ArgumentException("CalLink cannot contain relative traversal segments.", nameof(options));
         if (options.Config?.AdditionalFields is { } fields)
             foreach (string key in fields.Keys)
@@ -125,11 +126,16 @@ public sealed class Calcom : ICalcom
     private static void ValidateConfiguration(CalcomConfiguration configuration)
     {
         ArgumentNullException.ThrowIfNull(configuration);
-        foreach (string value in new[] { configuration.Origin, configuration.EmbedScriptUrl })
+        static Uri ValidateUrl(string value)
+        {
             if (!Uri.TryCreate(value, UriKind.Absolute, out Uri? uri) ||
                 !(uri.Scheme == Uri.UriSchemeHttps || (uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback)) || uri.UserInfo.Length > 0)
                 throw new ArgumentException("Cal.com instance and SDK URLs must use HTTPS (HTTP is allowed for loopback development).", nameof(configuration));
-        var origin = new Uri(configuration.Origin);
+            return uri;
+        }
+
+        Uri origin = ValidateUrl(configuration.Origin);
+        ValidateUrl(configuration.EmbedScriptUrl);
         if (origin.AbsolutePath != "/" || origin.Query.Length > 0 || origin.Fragment.Length > 0)
             throw new ArgumentException("Origin must contain only the scheme, host, and optional port.", nameof(configuration));
     }
@@ -149,7 +155,7 @@ public sealed class Calcom : ICalcom
         };
         if (handlers is null) return;
         CalcomEvent data = JsonSerializer.Deserialize(json, LibraryJsonContext.Default.CalcomEvent)!;
-        foreach (Func<CalcomEvent, Task> handler in handlers.GetInvocationList())
+        foreach (Func<CalcomEvent, Task> handler in Delegate.EnumerateInvocationList(handlers))
             await handler(data);
     }
 
