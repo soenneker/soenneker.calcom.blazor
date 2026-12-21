@@ -125,3 +125,34 @@ test('bootstrap queues namespace initialization before the SDK arrives', async (
     assert.equal(env.context.window.Cal.q[0][0], 'initNamespace');
     assert.equal(env.context.window.Cal.ns.demo.q.length, 2);
 });
+
+test('routes reused namespaces only to the current connected frame', async () => {
+    const env = await setup(), session = env.create();
+    const first = env.element('first'), second = env.element('second');
+    session.createInline('first', options());
+    const namespace = env.calls[0].namespace, stale = first.frames[0];
+    session.destroyInline('first');
+    session.createInline('second', options());
+    assert.equal(env.calls.at(-1).namespace, namespace);
+    const current = second.frames[0];
+    env.emit(stale, namespace);
+    env.emit(current, namespace, undefined, 'linkReady:extra');
+    env.emit(current, namespace, undefined, 'linkReady:');
+    current.src = 'https://other.test/frame';
+    env.emit(current, namespace);
+    current.src = 'https://app.cal.com/demo';
+    assert.equal(env.received.length, 0);
+    env.emit(current, namespace);
+    assert.equal(env.received.length, 1);
+    assert.equal(JSON.parse(env.received[0][2]).elementId, 'second');
+    session.dispose();
+});
+
+test('validates decoded path segments independently of the query', async () => {
+    const env = await setup(), session = env.create();
+    env.element('slot');
+    for (const calLink of ['user/./demo', 'user/%2e%2E/demo', 'user/%2E?x=y', '..', 'user/..'])
+        assert.throws(() => session.createInline('slot', options({ calLink })));
+    session.createInline('slot', options({ calLink: 'user.name/demo?path=/../' }));
+    session.dispose();
+});

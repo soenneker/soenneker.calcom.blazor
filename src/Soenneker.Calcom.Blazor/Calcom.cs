@@ -56,16 +56,20 @@ public sealed class Calcom : ICalcom
     public async ValueTask Initialize(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
-        await _initializer.Init(linked.Token);
+        CancellationToken lifetime = _lifetime.Token;
+        using var linked = cancellationToken.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime) : null;
+        CancellationToken operation = linked?.Token ?? lifetime;
+        await _initializer.Init(operation);
     }
 
     private async ValueTask Invoke(string method, CancellationToken token, params object?[] args)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, _lifetime.Token);
-        await _initializer.Init(linked.Token);
-        try { await _session!.InvokeVoidAsync(method, linked.Token, args); }
+        CancellationToken lifetime = _lifetime.Token;
+        using var linked = token.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(token, lifetime) : null;
+        CancellationToken operation = linked?.Token ?? lifetime;
+        await _initializer.Init(operation);
+        try { await _session!.InvokeVoidAsync(method, operation, args); }
         catch (JSDisconnectedException) { throw; }
         catch (JSException ex) { throw new InvalidOperationException($"Calcom operation '{method}' failed.", ex); }
     }
@@ -110,15 +114,20 @@ public sealed class Calcom : ICalcom
         ArgumentException.ThrowIfNullOrWhiteSpace(options.CalLink);
         string link = options.CalLink;
         int query = link.IndexOf('?');
-        string path = Uri.UnescapeDataString(query < 0 ? link : link[..query]);
-        if (string.IsNullOrWhiteSpace(path) || path.StartsWith('/') || path.Contains('\\') || path.Contains(':') || path.Contains('#') ||
-            link.Contains('#') || link.AsSpan().ContainsAny('\r', '\n', '\t'))
+        ReadOnlySpan<char> path = query < 0 ? link : link.AsSpan(0, query);
+        if (path.Contains('%'))
+            path = Uri.UnescapeDataString(path);
+        if (path.IsWhiteSpace() || path[0] == '/' || path.ContainsAny('\\', ':', '#') ||
+            (query >= 0 && link.AsSpan(query).Contains('#')) || link.AsSpan().ContainsAny('\r', '\n', '\t'))
             throw new ArgumentException("CalLink must be a relative booking path such as username/demo, optionally followed by query parameters.", nameof(options));
-        foreach (Range segment in path.AsSpan().Split('/'))
-            if (path.AsSpan(segment) is "." or "..")
-                throw new ArgumentException("CalLink cannot contain relative traversal segments.", nameof(options));
+        if (path.Contains('.'))
+        {
+            foreach (Range segment in path.Split('/'))
+                if (path[segment] is "." or "..")
+                    throw new ArgumentException("CalLink cannot contain relative traversal segments.", nameof(options));
+        }
         if (options.Config?.AdditionalFields is { } fields)
-            foreach (string key in fields.Keys)
+            foreach ((string key, _) in fields)
                 if (string.IsNullOrWhiteSpace(key) || key is "iframeAttrs" or "__proto__" or "constructor" or "prototype" || key.StartsWith("cal.", StringComparison.Ordinal) || key.StartsWith("flag.", StringComparison.Ordinal))
                     throw new ArgumentException("AdditionalFields contains a reserved SDK parameter.", nameof(options));
     }
@@ -141,9 +150,9 @@ public sealed class Calcom : ICalcom
     }
 
     [JSInvokable]
-    public async Task ReceiveEvent(string name, string json)
+    public Task ReceiveEvent(string name, string json)
     {
-        if (_disposed) return;
+        if (_disposed) return Task.CompletedTask;
         Func<CalcomEvent, Task>? handlers = name switch
         {
             "linkReady" => LinkReady,
@@ -153,7 +162,11 @@ public sealed class Calcom : ICalcom
             "bookerReady" => BookerReady,
             _ => null
         };
-        if (handlers is null) return;
+        return handlers is null ? Task.CompletedTask : Dispatch(handlers, json);
+    }
+
+    private static async Task Dispatch(Func<CalcomEvent, Task> handlers, string json)
+    {
         CalcomEvent data = JsonSerializer.Deserialize(json, LibraryJsonContext.Default.CalcomEvent)!;
         foreach (Func<CalcomEvent, Task> handler in Delegate.EnumerateInvocationList(handlers))
             await handler(data);

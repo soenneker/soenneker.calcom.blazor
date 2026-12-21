@@ -13,7 +13,7 @@ public sealed class CalcomTests : HostedUnitTest
     [Test]
     public async Task RejectsInvalidPathsAndReservedConfigurationBeforeInterop()
     {
-        foreach (string path in new[] { "", "https://cal.com/demo", "//evil.test", "../demo", "user/%2e%2e/demo", "user\\demo", "user/demo#fragment" })
+        foreach (string path in new[] { "", "https://cal.com/demo", "//evil.test", "../demo", "user/%2e%2e/demo", "user\\demo", "user/demo#fragment", "?date=1", "user/%2e%2e/demo?date=1", "%2Fdemo?x=y" })
             await Reject(() => _calcom.OpenPopup(new() { CalLink = path }));
         await Reject(() => _calcom.CreateInline("", new() { CalLink = "user/demo" }));
         await Reject(() => _calcom.CreateFloatingButton(new() { CalLink = "user/demo", ButtonText = " " }));

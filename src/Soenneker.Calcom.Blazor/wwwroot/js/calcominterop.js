@@ -28,11 +28,22 @@ function getFrames(namespace) {
     return [...document.getElementsByName(`cal-embed=${namespace}`)].filter(el => el.tagName === "IFRAME" && el.isConnected);
 }
 
+function hasFrame(namespace, event) {
+    const frames = document.getElementsByName('cal-embed=' + namespace);
+    for (let i = 0; i < frames.length; i++) {
+        const frame = frames[i];
+        if (frame.tagName !== "IFRAME" || !frame.isConnected) continue;
+        if (!event || (frame.contentWindow === event.source && new URL(frame.src).origin === event.origin)) return true;
+    }
+    return false;
+}
+
 export function create(id, configurationJson, dotnet) {
     const configuration = JSON.parse(configurationJson);
     if (!window.Cal?.instance) throw new Error("The Cal.com embed SDK has not finished loading.");
     const origin = new URL(configuration.origin).origin;
     const records = new Map();
+    const byNamespace = new Map();
     let sequence = 0;
     let disposed = false;
     const ensureActive = () => { if (disposed) throw new Error("Cal.com session is disposed."); };
@@ -41,8 +52,9 @@ export function create(id, configurationJson, dotnet) {
         const link = options.calLink;
         if (typeof link !== "string" || !link.trim() || link.startsWith("/") || /[\\#\r\n\t]/.test(link))
             throw new Error("CalLink must be a relative booking path.");
-        const path = decodeURIComponent(link.split("?")[0]);
-        if (path.includes(":") || path.includes("\\") || path.startsWith("/") || path.split("/").some(part => part === "." || part === ".."))
+        const query = link.indexOf("?");
+        const path = decodeURIComponent(query < 0 ? link : link.slice(0, query));
+        if (path.includes(":") || path.includes("\\") || path.startsWith("/") || /(?:^|\/)\.{1,2}(?:\/|$)/.test(path))
             throw new Error("CalLink must stay within the configured Cal.com origin.");
         const url = new URL(link, origin + "/");
         if (url.origin !== origin) throw new Error("CalLink must stay within the configured Cal.com origin.");
@@ -55,12 +67,11 @@ export function create(id, configurationJson, dotnet) {
         useSlotsViewOnSmallScreen: ui.useSlotsViewOnSmallScreen ?? false,
         cssVarsPerTheme: { light: ui.lightCssVariables ?? {}, dark: ui.darkCssVariables ?? {} }
     });
-    const bookingConfig = options => {
+    const bookingConfig = (options, ui) => {
         const { additionalFields, ...typed } = options.config ?? {};
         for (const key of Object.keys(additionalFields ?? {}))
             if (["iframeAttrs", "__proto__", "constructor", "prototype"].includes(key) || key.startsWith("cal.") || key.startsWith("flag."))
                 throw new Error("AdditionalFields contains a reserved SDK parameter.");
-        const ui = uiConfig(options.ui);
         return { ...additionalFields, ...typed, theme: ui.theme, layout: ui.layout };
     };
     const acquire = (key, kind, element = null) => {
@@ -69,6 +80,7 @@ export function create(id, configurationJson, dotnet) {
         window.Cal("init", namespace, { origin });
         const record = { namespace, kind, element, key, pending: null };
         records.set(key, record);
+        byNamespace.set(namespace, record);
         return record;
     };
     const command = (record, action, args) => window.Cal.ns[record.namespace](action, args);
@@ -83,6 +95,7 @@ export function create(id, configurationJson, dotnet) {
         if (!record) return;
         // Remove from event routing first, before invoking SDK cleanup.
         records.delete(key);
+        byNamespace.delete(record.namespace);
         if (record.kind === "inline") {
             record.element.replaceChildren();
             if (!record.hadContainerClass) record.element.classList.remove("cal-inline-container");
@@ -96,10 +109,14 @@ export function create(id, configurationJson, dotnet) {
     const onMessage = event => {
         const fullType = event.data?.fullType;
         if (disposed || typeof fullType !== "string" || event.origin !== origin) return;
-        const [prefix, namespace, action, extra] = fullType.split(":");
-        if (prefix !== "CAL" || extra !== undefined || !actions.has(action)) return;
-        const record = [...records.values()].find(item => item.namespace === namespace);
-        if (!record || !getFrames(namespace).some(frame => frame.contentWindow === event.source && new URL(frame.src).origin === event.origin)) return;
+        if (!fullType.startsWith("CAL:")) return;
+        const separator = fullType.indexOf(":", 4);
+        if (separator < 0) return;
+        const namespace = fullType.slice(4, separator);
+        const action = fullType.slice(separator + 1);
+        if (!actions.has(action)) return;
+        const record = byNamespace.get(namespace);
+        if (!record || !hasFrame(namespace, event)) return;
         dotnet.invokeMethodAsync("ReceiveEvent", action, JSON.stringify({
             namespace, elementId: record.kind === "inline" ? record.key.slice(7) : null, data: event.data.data ?? {}
         })).catch(error => { if (!disposed) console.error("Cal.com callback failed", error); });
@@ -115,7 +132,7 @@ export function create(id, configurationJson, dotnet) {
             record.pending = null;
             if (error) reject(error); else resolve();
         };
-        const check = () => { if (getFrames(record.namespace).length) finish(); };
+        const check = () => { if (hasFrame(record.namespace)) finish(); };
         const observer = new MutationObserver(check);
         const timeout = setTimeout(() => finish(new Error("Cal.com did not create its modal within 15 seconds.")), 15000);
         controller.signal.addEventListener("abort", () => finish(new Error("Cal.com modal was closed before initialization completed.")), { once: true });
@@ -126,7 +143,8 @@ export function create(id, configurationJson, dotnet) {
         createInline(elementId, json) {
             ensureActive();
             const options = read(json);
-            const config = bookingConfig(options);
+            const ui = uiConfig(options.ui);
+            const config = bookingConfig(options, ui);
             const key = `inline:${elementId}`;
             const element = document.getElementById(elementId);
             if (!element) throw new Error(`Container '${elementId}' was not found.`);
@@ -139,28 +157,30 @@ export function create(id, configurationJson, dotnet) {
             containerOwners.set(element, id);
             try {
                 command(record, "inline", { calLink: options.calLink, elementOrSelector: element, config });
-                command(record, "ui", uiConfig(options.ui));
-                if (!getFrames(record.namespace).length) throw new Error("Cal.com could not create the inline embed.");
+                command(record, "ui", ui);
+                if (!hasFrame(record.namespace)) throw new Error("Cal.com could not create the inline embed.");
             } catch (error) { remove(key); throw error; }
         },
         destroyInline(elementId) { remove(`inline:${elementId}`); },
         async openPopup(json) {
             ensureActive();
             const options = read(json);
-            const config = bookingConfig(options);
+            const ui = uiConfig(options.ui);
+            const config = bookingConfig(options, ui);
             remove("popup");
             const record = acquire("popup", "popup");
             try {
                 command(record, "modal", { calLink: options.calLink, config });
                 await waitForModal(record);
-                command(record, "ui", uiConfig(options.ui));
+                command(record, "ui", ui);
             } catch (error) { if (records.get("popup") === record) remove("popup"); throw error; }
         },
         closePopup() { remove("popup"); },
         createFloatingButton(json) {
             ensureActive();
             const options = read(json);
-            const config = bookingConfig(options);
+            const ui = uiConfig(options.ui);
+            const config = bookingConfig(options, ui);
             remove("floating");
             const record = acquire("floating", "floating");
             record.buttonId = `cal-button-${id}`;
@@ -169,7 +189,7 @@ export function create(id, configurationJson, dotnet) {
                     buttonText: options.buttonText, hideButtonIcon: options.hideButtonIcon,
                     buttonPosition: options.buttonPosition, buttonColor: options.buttonColor,
                     buttonTextColor: options.buttonTextColor, attributes: { id: record.buttonId } });
-                command(record, "ui", uiConfig(options.ui));
+                command(record, "ui", ui);
                 if (!document.getElementById(record.buttonId)) throw new Error("Cal.com could not create its floating button.");
             } catch (error) { remove("floating"); throw error; }
         },
